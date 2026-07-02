@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import re
+import sys
+from dataclasses import dataclass, asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+import requests
+import yaml
+from bs4 import BeautifulSoup
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG_PATH = ROOT / "organizations.yaml"
+OUT_DIR = ROOT / "output"
+OUT_DIR.mkdir(exist_ok=True)
+
+USER_AGENT = "ImpactCareerRadar/0.1 (+personal job radar; contact: caballero066@gmail.com)"
+TIMEOUT = 12
+
+GREENHOUSE_URL = "https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true"
+LEVER_URL = "https://api.lever.co/v0/postings/{slug}?mode=json"
+ASHBY_URL = "https://api.ashbyhq.com/posting-api/job-board/{slug}"
+WORKABLE_URL = "https://apply.workable.com/api/v1/widget/accounts/{slug}?details=true"
+
+@dataclass
+class Job:
+    organization: str
+    title: str
+    location: str
+    url: str
+    source: str
+    description: str
+    score: int = 0
+    score_reasons: str = ""
+    priority: int = 3
+    sectors: str = ""
+
+    @property
+    def id(self) -> str:
+        raw = f"{self.organization}|{self.title}|{self.location}|{self.url}"
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def load_config(path: Path = CONFIG_PATH) -> Dict[str, Any]:
+    with path.open("r", encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def clean_html(html: str) -> str:
+    if not html:
+        return ""
+    soup = BeautifulSoup(html, "html.parser")
+    return re.sub(r"\s+", " ", soup.get_text(" ")).strip()
+
+
+def normalize(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").lower()).strip()
+
+
+def request_json(url: str) -> Optional[Any]:
+    try:
+        r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT)
+        if r.status_code == 200 and "application/json" in r.headers.get("content-type", ""):
+            return r.json()
+        # Some ATS APIs return JSON with odd content-type. Humans, obviously.
+        if r.status_code == 200:
+            try:
+                return r.json()
+            except Exception:
+                return None
+        return None
+    except Exception:
+        return None
+
+
+def fetch_greenhouse(org: Dict[str, Any], slug: str) -> List[Job]:
+    data = request_json(GREENHOUSE_URL.format(slug=slug))
+    if not isinstance(data, dict) or "jobs" not in data:
+        return []
+    jobs = []
+    for j in data.get("jobs", []):
+        offices = j.get("offices") or []
+        location = ", ".join([o.get("name", "") for o in offices if o.get("name")]) or ""
+        jobs.append(Job(
+            organization=org["name"],
+            title=j.get("title", ""),
+            location=location,
+            url=j.get("absolute_url", ""),
+            source=f"greenhouse:{slug}",
+            description=clean_html(j.get("content", "")),
+            priority=org.get("priority", 3),
+            sectors=", ".join(org.get("sectors", [])),
+        ))
+    return jobs
+
+
+def fetch_lever(org: Dict[str, Any], slug: str) -> List[Job]:
+    data = request_json(LEVER_URL.format(slug=slug))
+    if not isinstance(data, list):
+        return []
+    jobs = []
+    for j in data:
+        categories = j.get("categories") or {}
+        loc = categories.get("location") or j.get("workplaceType") or ""
+        desc = " ".join([
+            j.get("descriptionPlain", ""),
+            j.get("additionalPlain", ""),
+            " ".join([str(x.get("text", "")) for x in j.get("lists", []) if isinstance(x, dict)]),
+        ])
+        jobs.append(Job(
+            organization=org["name"],
+            title=j.get("text", ""),
+            location=loc,
+            url=j.get("hostedUrl", ""),
+            source=f"lever:{slug}",
+            description=clean_html(desc),
+            priority=org.get("priority", 3),
+            sectors=", ".join(org.get("sectors", [])),
+        ))
+    return jobs
+
+
+def fetch_ashby(org: Dict[str, Any], slug: str) -> List[Job]:
+    data = request_json(ASHBY_URL.format(slug=slug))
+    if not isinstance(data, dict) or "jobs" not in data:
+        return []
+    jobs = []
+    for j in data.get("jobs", []):
+        loc = j.get("locationName") or ""
+        desc = clean_html(j.get("descriptionHtml", ""))
+        jobs.append(Job(
+            organization=org["name"],
+            title=j.get("title", ""),
+            location=loc,
+            url=j.get("jobUrl", ""),
+            source=f"ashby:{slug}",
+            description=desc,
+            priority=org.get("priority", 3),
+            sectors=", ".join(org.get("sectors", [])),
+        ))
+    return jobs
+
+
+def fetch_workable(org: Dict[str, Any], slug: str) -> List[Job]:
+    data = request_json(WORKABLE_URL.format(slug=slug))
+    jobs_raw = []
+    if isinstance(data, dict):
+        jobs_raw = data.get("jobs") or data.get("results") or []
+    if not isinstance(jobs_raw, list):
+        return []
+    jobs = []
+    for j in jobs_raw:
+        loc = j.get("location", {}).get("city", "") if isinstance(j.get("location"), dict) else j.get("location", "")
+        desc = clean_html(j.get("description", ""))
+        jobs.append(Job(
+            organization=org["name"],
+            title=j.get("title", ""),
+            location=loc,
+            url=j.get("url", "") or j.get("shortlink", ""),
+            source=f"workable:{slug}",
+            description=desc,
+            priority=org.get("priority", 3),
+            sectors=", ".join(org.get("sectors", [])),
+        ))
+    return jobs
+
+
+def fetch_auto(org: Dict[str, Any]) -> List[Job]:
+    slugs = org.get("slugs") or []
+    fetchers = [fetch_greenhouse, fetch_lever, fetch_ashby, fetch_workable]
+    for slug in slugs:
+        for fetcher in fetchers:
+            jobs = fetcher(org, slug)
+            if jobs:
+                return jobs
+    return []
+
+
+def fetch_jobs(org: Dict[str, Any]) -> List[Job]:
+    if org.get("source_type") != "ats":
+        return []
+    ats = org.get("ats", "auto")
+    slugs = org.get("slugs") or []
+    if ats == "auto":
+        return fetch_auto(org)
+    jobs: List[Job] = []
+    for slug in slugs:
+        if ats == "greenhouse":
+            jobs += fetch_greenhouse(org, slug)
+        elif ats == "lever":
+            jobs += fetch_lever(org, slug)
+        elif ats == "ashby":
+            jobs += fetch_ashby(org, slug)
+        elif ats == "workable":
+            jobs += fetch_workable(org, slug)
+    return jobs
+
+
+def score_job(job: Job, cfg: Dict[str, Any]) -> Job:
+    profile = cfg["profile"]
+    text = normalize(" ".join([job.organization, job.title, job.location, job.description, job.sectors]))
+    score = 0
+    reasons: List[str] = []
+
+    for kw, weight in profile.get("positive_keywords", {}).items():
+        if normalize(kw) in text:
+            score += int(weight)
+            reasons.append(f"+{weight} {kw}")
+
+    for kw, weight in profile.get("negative_keywords", {}).items():
+        if normalize(kw) in text:
+            score += int(weight)
+            reasons.append(f"{weight} {kw}")
+
+    loc_hit = False
+    for loc in profile.get("target_locations", []):
+        if normalize(loc) in text:
+            score += 6
+            loc_hit = True
+            reasons.append(f"+6 location:{loc}")
+            break
+    if not loc_hit and any(x in text for x in ["remote", "latin america", "latam"]):
+        score += 4
+        reasons.append("+4 remote/regional")
+
+    if job.priority == 1:
+        score += 4
+        reasons.append("+4 priority:1")
+    elif job.priority == 2:
+        score += 2
+        reasons.append("+2 priority:2")
+
+    job.score = score
+    job.score_reasons = "; ".join(reasons[:12])
+    return job
+
+
+def write_outputs(jobs: List[Job], cfg: Dict[str, Any], checked_orgs: List[str], no_endpoint: List[str]) -> None:
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    jobs_sorted = sorted(jobs, key=lambda j: j.score, reverse=True)
+    min_score = int(cfg["profile"].get("minimum_score", 20))
+    strong = [j for j in jobs_sorted if j.score >= min_score]
+
+    # CSV
+    csv_path = OUT_DIR / "jobs.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=["id", "organization", "title", "location", "score", "source", "url", "score_reasons"])
+        writer.writeheader()
+        for j in jobs_sorted:
+            writer.writerow({
+                "id": j.id,
+                "organization": j.organization,
+                "title": j.title,
+                "location": j.location,
+                "score": j.score,
+                "source": j.source,
+                "url": j.url,
+                "score_reasons": j.score_reasons,
+            })
+
+    # JSON
+    with (OUT_DIR / "jobs.json").open("w", encoding="utf-8") as f:
+        json.dump([asdict(j) | {"id": j.id} for j in jobs_sorted], f, ensure_ascii=False, indent=2)
+
+    # Markdown digest
+    md = []
+    md.append(f"# Impact Career Radar Digest\n")
+    md.append(f"Generated: {now}\n")
+    md.append(f"Found {len(jobs_sorted)} ATS jobs across {len(checked_orgs)} automated organizations. {len(strong)} matched the minimum score ({min_score}+).\n")
+
+    if strong:
+        md.append("## Recommended opportunities\n")
+        for idx, j in enumerate(strong[:20], 1):
+            md.append(f"### {idx}. {j.title} — {j.organization}\n")
+            md.append(f"- Score: **{j.score}**")
+            md.append(f"- Location: {j.location or 'Not specified'}")
+            md.append(f"- Source: {j.source}")
+            md.append(f"- Link: {j.url}")
+            md.append(f"- Why it matched: {j.score_reasons or 'No explicit reasons captured'}\n")
+    else:
+        md.append("## Recommended opportunities\n")
+        md.append("No high-fit opportunities found today. Humanity survives another day of not reading job boards.\n")
+
+    md.append("## Manual / aggregator sources to review\n")
+    manual = [o for o in cfg["organizations"] if o.get("source_type") in ["manual", "job_board"]]
+    for o in manual:
+        md.append(f"- **{o['name']}** ({o.get('priority', 3)}): {o.get('url') or o.get('careers_url', '')}")
+
+    if no_endpoint:
+        md.append("\n## Automated sources with no public ATS match today\n")
+        md.append("These may still be useful, but their ATS was not auto-discovered. Review manually or add a known slug/ATS in organizations.yaml.\n")
+        for name in no_endpoint[:40]:
+            md.append(f"- {name}")
+
+    (OUT_DIR / "digest.md").write_text("\n".join(md), encoding="utf-8")
+
+
+def main() -> int:
+    cfg = load_config()
+    all_jobs: List[Job] = []
+    checked_orgs: List[str] = []
+    no_endpoint: List[str] = []
+
+    for org in cfg.get("organizations", []):
+        if org.get("source_type") != "ats":
+            continue
+        checked_orgs.append(org["name"])
+        jobs = fetch_jobs(org)
+        if not jobs:
+            no_endpoint.append(org["name"])
+        for job in jobs:
+            all_jobs.append(score_job(job, cfg))
+
+    write_outputs(all_jobs, cfg, checked_orgs, no_endpoint)
+    print(f"Wrote {len(all_jobs)} jobs to {OUT_DIR}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
